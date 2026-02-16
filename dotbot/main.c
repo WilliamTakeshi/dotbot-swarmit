@@ -40,6 +40,9 @@
 #define DB_DIRECTION_THRESHOLD      (0.01)   ///< Threshold to update the direction
 #define DB_DIRECTION_INVALID        (-1000)  ///< Invalid angle e.g out of [0, 360] range
 #define DB_MAX_SPEED                (70)     ///< Max speed in autonomous control mode
+#define DB_TURN_ALIGN_PWM           (65)     /// slow, safe rotation
+#define DB_TURN_ALIGN_START_DEG     (15)     /// begin turning if error larger than this
+#define DB_TURN_ALIGN_DONE_DEG      (5)      /// stop turning when within this angle
 #if defined(BOARD_DOTBOT_V2)
 #define DB_REDUCE_SPEED_FACTOR  (0.8)  ///< Reduction factor applied to speed when close to target or error angle is too large
 #define DB_REDUCE_SPEED_ANGLE   (25)   ///< Max angle amplitude where speed reduction factor is applied
@@ -108,6 +111,7 @@ static void _timeout_check(void);
 static void _advertise(void);
 static void _compute_angle(const protocol_lh2_location_t *next, const protocol_lh2_location_t *origin, int16_t *angle);
 static void _update_control_loop(void);
+static bool _turn_align_to_waypoint(void);
 static void _position_update(void);
 
 //=========================== callbacks ========================================
@@ -135,6 +139,18 @@ static void _rx_data_callback(const uint8_t *pkt, size_t len) {
             db_motors_set_speed(0, 0);
             break;
         case DB_PROTOCOL_LH2_WAYPOINTS:
+        {
+            db_motors_set_speed(0, 0);
+            _dotbot_vars.control_mode = ControlManual;
+            _dotbot_vars.waypoints_threshold = (uint32_t)((uint8_t)*cmd_ptr++ * 1000);
+            _dotbot_vars.waypoints.length = (uint8_t)*cmd_ptr++;
+            memcpy(&_dotbot_vars.waypoints.points, cmd_ptr, _dotbot_vars.waypoints.length * sizeof(protocol_lh2_location_t));
+            _dotbot_vars.next_waypoint_idx = 0;
+            if (_dotbot_vars.waypoints.length > 0) {
+                _dotbot_vars.control_mode = ControlAuto;
+            }
+        } break;
+        case DB_PROTOCOL_LH2_WAYPOINTS_TURN_GO:
         {
             db_motors_set_speed(0, 0);
             _dotbot_vars.control_mode = ControlManual;
@@ -204,7 +220,12 @@ int main(void) {
         }
 
         if (_dotbot_vars.update_control_loop) {
-            _update_control_loop();
+            bool turning = _turn_align_to_waypoint();
+
+            if (!turning) {
+                _update_control_loop();
+            }
+
             _dotbot_vars.update_control_loop = false;
         }
 
@@ -290,6 +311,65 @@ static void _update_control_loop(void) {
 
     db_motors_set_speed(left_speed, right_speed);
 }
+
+static bool _turn_align_to_waypoint(void) {
+
+    // No waypoint → nothing to do
+    if (_dotbot_vars.next_waypoint_idx >= _dotbot_vars.waypoints.length) {
+        return false;
+    }
+
+    // Direction unknown → cannot align
+    if (_dotbot_vars.direction == DB_DIRECTION_INVALID) {
+        return false;
+    }
+
+    // Compute angle to target waypoint
+    int16_t angle_to_target = 0;
+
+    protocol_lh2_location_t last_location = {
+        .x = _dotbot_vars.last_position.x,
+        .y = _dotbot_vars.last_position.y,
+        .z = 0
+    };
+
+    _compute_angle(
+        &_dotbot_vars.waypoints.points[_dotbot_vars.next_waypoint_idx],
+        &last_location,
+        &angle_to_target
+    );
+
+    // Shortest signed error in [-180, 180]
+    int16_t error = angle_to_target - _dotbot_vars.direction;
+
+    if (error < -180) error += 360;
+    else if (error > 180) error -= 360;
+
+    // Already aligned → stop motors and exit
+    if (error <= DB_TURN_ALIGN_DONE_DEG && error >= -DB_TURN_ALIGN_DONE_DEG) {
+        db_motors_set_speed(0, 0);
+        return false;
+    }
+
+    // Error too small to justify turning → let waypoint controller handle it
+    if (error <= DB_TURN_ALIGN_START_DEG && error >= -DB_TURN_ALIGN_START_DEG) {
+        return false;
+    }
+
+    // --- TURN IN PLACE ---
+    int16_t pwm = DB_TURN_ALIGN_PWM;
+
+    if (error > 0) {
+        // rotate one direction
+        db_motors_set_speed(+pwm, -pwm);
+    } else {
+        // rotate opposite direction
+        db_motors_set_speed(-pwm, +pwm);
+    }
+
+    return true;  // still turning → caller must NOT run _update_control_loop()
+}
+
 
 static void _compute_angle(const protocol_lh2_location_t *next, const protocol_lh2_location_t *origin, int16_t *angle) {
     float dx = ((float)next->x - (float)origin->x) / 1e6;
